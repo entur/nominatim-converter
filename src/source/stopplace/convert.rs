@@ -136,6 +136,7 @@ fn gosp_members(gosp: &GroupOfStopPlacesXml) -> &[RefAttr] {
 /// Groups sharing a member stop describe one place, either listed twice (Tønsberg) or split
 /// into overlapping groups (Bergen). Each such cluster keeps its strongest group; the others
 /// are returned, mapped to the group they yield to. Ties go to more members, then the lower id.
+/// Groups `convert_gosp` drops (no name or centroid) stay out, so they can't demote the rest.
 fn overlapping_secondaries<'a>(
     groups: &[(&'a GroupOfStopPlacesXml, f64)],
 ) -> HashMap<&'a str, &'a GroupOfStopPlacesXml> {
@@ -149,6 +150,9 @@ fn overlapping_secondaries<'a>(
     let mut parent: Vec<usize> = (0..groups.len()).collect();
     let mut first_group_of: HashMap<&str, usize> = HashMap::new();
     for (i, (gosp, _)) in groups.iter().enumerate() {
+        if gosp.name.is_none() || gosp.centroid.is_none() {
+            continue;
+        }
         for m in gosp_members(gosp) {
             match first_group_of.get(m.ref_.as_str()) {
                 Some(&j) => {
@@ -1537,6 +1541,14 @@ mod tests {
             ("NSR:GroupOfStopPlaces:1".into(), "NSR:GroupOfStopPlaces:2".into()),
             ("NSR:GroupOfStopPlaces:3".into(), "NSR:GroupOfStopPlaces:2".into()),
         ]);
+    }
+
+    #[test]
+    fn unconvertible_groups_do_not_join_overlap() {
+        let (kept, mut nameless, mut nowhere) = (group("1", &["1", "2"]), group("2", &["1", "2", "3"]), group("3", &["2"]));
+        nameless.name = None;
+        nowhere.centroid = None;
+        assert!(demoted(&[(&kept, 0.5), (&nameless, 0.9), (&nowhere, 0.9)]).is_empty());
     }
 
     #[test]
