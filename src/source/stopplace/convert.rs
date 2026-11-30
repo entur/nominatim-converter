@@ -14,7 +14,7 @@ use crate::target::nominatim_place::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Importance floor for GoSPs listed in `secondaryGosps`. Must be strictly positive: Photon
+/// Importance floor for secondary GoSPs (see `overlapping_secondaries`). Must be strictly positive: Photon
 /// adds importance to the document score after wrapping the query in a `function_score` with
 /// `boostMode=Sum`. Empirically, a negative importance can drive the combined score below zero,
 /// at which point Lucene clamps it and the document disappears from results. The actual
@@ -78,18 +78,20 @@ pub fn convert_all(
     let stop_by_id: HashMap<&str, &StopPlaceXml> =
         result.stop_places.iter().map(|sp| (sp.id.as_str(), sp)).collect();
 
-    let secondary_gosps: HashSet<&str> = stop_place.group_of_stop_places.secondary_gosps
-        .iter().map(String::as_str).collect();
-    log_secondary_gosps(&secondary_gosps, &result.groups);
-
     // Convert groups of stop places, except those whose members are all skipped, none for a stop
     // in another register
-    for gosp in &result.groups {
-        let members = gosp.members.as_ref().map_or(&[][..], |m| &m.refs);
-        if !members.is_empty() && members.iter().all(|m| skip.contains(&m.ref_) && !skip.replaced.contains(&m.ref_)) {
-            continue;
-        }
-        let is_secondary = secondary_gosps.contains(gosp.id.as_str());
+    let groups: Vec<(&GroupOfStopPlacesXml, f64)> = result.groups.iter()
+        .filter(|gosp| {
+            let members = gosp_members(gosp);
+            members.is_empty() || !members.iter().all(|m| skip.contains(&m.ref_) && !skip.replaced.contains(&m.ref_))
+        })
+        .map(|gosp| (gosp, gosp_importance(&importance_calc, gosp, &stop_popularities)))
+        .collect();
+    let secondaries = overlapping_secondaries(&groups);
+    log_secondaries(&secondaries);
+
+    for &(gosp, _) in &groups {
+        let is_secondary = secondaries.contains_key(gosp.id.as_str());
         if let Some(entry) = convert_gosp(
             stop_place, &importance_calc, gosp, &result.topo_places,
             &stop_popularities, &stop_by_id, is_secondary,
@@ -127,24 +129,69 @@ fn no_fare_zones_warning(parsed: &ParseResult) -> Option<String> {
                          parsed.stop_places.len()))
 }
 
-/// Log the configured secondary-GoSP demotions (and warn about configured IDs that
-/// don't exist in the input) to stderr. No effect on the NDJSON output.
-fn log_secondary_gosps(secondary_gosps: &HashSet<&str>, groups: &[GroupOfStopPlacesXml]) {
-    if secondary_gosps.is_empty() {
-        return;
+fn gosp_members(gosp: &GroupOfStopPlacesXml) -> &[RefAttr] {
+    gosp.members.as_ref().map_or(&[][..], |m| &m.refs)
+}
+
+/// Groups sharing a member stop describe one place, either listed twice (Tønsberg) or split
+/// into overlapping groups (Bergen). Each such cluster keeps its strongest group; the others
+/// are returned, mapped to the group they yield to. Ties go to more members, then the lower id.
+/// Groups `convert_gosp` drops (no name or centroid) stay out, so they can't demote the rest.
+fn overlapping_secondaries<'a>(
+    groups: &[(&'a GroupOfStopPlacesXml, f64)],
+) -> HashMap<&'a str, &'a GroupOfStopPlacesXml> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
     }
-    let gosp_ids: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-    let n = secondary_gosps.len();
-    eprintln!("Demoting {n} configured secondary GoSP{}:", if n == 1 { "" } else { "s" });
-    for gosp in groups {
-        if secondary_gosps.contains(gosp.id.as_str()) {
-            eprintln!("  {} \"{}\"", gosp.id, gosp.name.as_deref().unwrap_or(""));
+    let mut parent: Vec<usize> = (0..groups.len()).collect();
+    let mut first_group_of: HashMap<&str, usize> = HashMap::new();
+    for (i, (gosp, _)) in groups.iter().enumerate() {
+        if gosp.name.is_none() || gosp.centroid.is_none() {
+            continue;
+        }
+        for m in gosp_members(gosp) {
+            match first_group_of.get(m.ref_.as_str()) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    parent[a] = b;
+                }
+                None => { first_group_of.insert(&m.ref_, i); }
+            }
         }
     }
-    for id in secondary_gosps {
-        if !gosp_ids.contains(id) {
-            eprintln!("  warning: configured secondary GoSP {id} not found in input - typo?");
+
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..groups.len() {
+        clusters.entry(root(&mut parent, i)).or_default().push(i);
+    }
+    let id_number = |g: &GroupOfStopPlacesXml| g.id.rsplit(':').next().and_then(|n| n.parse::<u64>().ok());
+    let stronger = |a: usize, b: usize| {
+        let ((ga, ia), (gb, ib)) = (groups[a], groups[b]);
+        ia.total_cmp(&ib)
+            .then(gosp_members(ga).len().cmp(&gosp_members(gb).len()))
+            .then(id_number(gb).cmp(&id_number(ga)))
+    };
+
+    let mut secondaries = HashMap::new();
+    for cluster in clusters.into_values().filter(|c| c.len() > 1) {
+        let kept = cluster.iter().copied().max_by(|&a, &b| stronger(a, b)).expect("non-empty cluster");
+        for i in cluster.into_iter().filter(|&i| i != kept) {
+            secondaries.insert(groups[i].0.id.as_str(), groups[kept].0);
         }
+    }
+    secondaries
+}
+
+/// Log the overlap demotions to stderr. No effect on the NDJSON output.
+fn log_secondaries(secondaries: &HashMap<&str, &GroupOfStopPlacesXml>) {
+    let mut lines: Vec<_> = secondaries.iter().collect();
+    lines.sort_by_key(|(id, _)| **id);
+    for (id, kept) in lines {
+        eprintln!("Demoting GoSP {id}: shares member stops with {} \"{}\"", kept.id, kept.name.as_deref().unwrap_or(""));
     }
 }
 
@@ -529,6 +576,21 @@ fn build_stop_extra(
     }
 }
 
+/// A non-secondary GoSP's importance, capped at `GOSP_IMPORTANCE_CAP` so the group doesn't
+/// swallow an exact member-name match.
+fn gosp_importance(
+    importance_calc: &ImportanceCalculator,
+    gosp: &GroupOfStopPlacesXml,
+    stop_popularities: &HashMap<String, i64>,
+) -> f64 {
+    let pop = calculate_gosp_popularity(gosp, stop_popularities);
+    let capped = importance_calc.calculate_importance_for(&gosp.id, pop).min(GOSP_IMPORTANCE_CAP);
+    let country = gosp.centroid.as_ref()
+        .and_then(|c| geo::get_country(&Coordinate::new(c.location.latitude, c.location.longitude)))
+        .unwrap_or_else(Country::no);
+    importance_calc.apply_country_factor(capped, Some(&country))
+}
+
 pub(crate) fn convert_gosp(
     stop_place: &StopPlaceConfig,
     importance_calc: &ImportanceCalculator,
@@ -545,16 +607,12 @@ pub(crate) fn convert_gosp(
     let GospGeography { locality, locality_gid, county, county_gid } =
         resolve_gosp_geography(gosp, topo_places, stop_by_id);
 
-    let gosp_pop = calculate_gosp_popularity(gosp, stop_popularities);
     let country = geo::get_country(&coord).unwrap_or_else(Country::no);
-    // Two-sided clamp within the Nominatim 0-1 spec: secondary GoSPs ride the configured floor
-    // (never below) so they sink under real stops; non-secondary GoSPs are capped at
-    // `GOSP_IMPORTANCE_CAP` (never above) so they don't swallow an exact member-name match.
+    // Secondary GoSPs ride the floor (never below) so they sink under real stops.
     let raw_importance = if is_secondary {
         SECONDARY_GOSP_IMPORTANCE.max(IMPORTANCE_FLOOR)
     } else {
-        let capped = importance_calc.calculate_importance_for(&gosp.id, gosp_pop).min(GOSP_IMPORTANCE_CAP);
-        importance_calc.apply_country_factor(capped, Some(&country))
+        gosp_importance(importance_calc, gosp, stop_popularities)
     };
     let importance = RawNumber::from_f64_6dp(raw_importance);
 
@@ -574,8 +632,8 @@ pub(crate) fn convert_gosp(
     // Secondary GoSPs use rank_address 0 so Photon maps them to AddressType.OTHER instead of
     // HOUSE. In the autocomplete short-query path (`SearchQueryBuilder.setupShortQuery`), every
     // doc whose `OBJECT_TYPE != "other"` earns a +0.4 function-score weight; secondary GoSPs
-    // forfeit that boost. Combined with the importance cap, this is enough to push the bare
-    // "Bergen" GoSP below real Bergen stops without modifying any user-visible field.
+    // forfeit that boost. With the importance floor, that sinks a secondary group below real stops
+    // without modifying any user-visible field.
     let rank_address = if is_secondary { 0 } else { stop_place.group_of_stop_places.rank_address };
 
     // Only member names, not their alternative names: a group's importance beats any member's,
@@ -1439,43 +1497,75 @@ mod tests {
         assert_eq!(calculate_gosp_popularity(&gosp, &HashMap::new()), 1.0);
     }
 
+    fn group(id: &str, members: &[&str]) -> GroupOfStopPlacesXml {
+        GroupOfStopPlacesXml {
+            id: format!("NSR:GroupOfStopPlaces:{id}"),
+            name: Some(format!("G{id}")),
+            centroid: Some(CentroidXml { location: LocationXml { longitude: 10.75, latitude: 59.91 } }),
+            members: Some(MembersXml {
+                refs: members.iter().map(|m| RefAttr { ref_: format!("NSR:StopPlace:{m}") }).collect(),
+            }),
+        }
+    }
+
+    fn demoted(groups: &[(&GroupOfStopPlacesXml, f64)]) -> Vec<(String, String)> {
+        let mut v: Vec<_> = overlapping_secondaries(groups).into_iter()
+            .map(|(id, kept)| (id.to_string(), kept.id.clone())).collect();
+        v.sort();
+        v
+    }
+
     #[test]
-    fn convert_caps_secondary_gosp_importance() {
-        // Configures GoSP:1 (Oslo) as secondary and asserts both demotion levers fire:
-        // importance capped, rank_address set to 0. GoSP:72 (Hammerfest) is the control - same
-        // fixture, no demotion config, must keep its full importance and configured rank_address.
-        let mut config = test_config();
-        config.stop_place.as_mut().expect("stopplace config present").group_of_stop_places.secondary_gosps =
-            vec!["NSR:GroupOfStopPlaces:1".to_string()];
-        let input = test_data_path("stopPlaces.xml");
-        let output = std::env::temp_dir().join("test_secondary_gosp_cap.ndjson");
-        convert_all(&config, &input, &output, false, &UsageBoost::empty(), &SkipSet::default()).unwrap();
-        let content = std::fs::read_to_string(&output).unwrap();
-        let _ = std::fs::remove_file(&output);
+    fn overlapping_groups_keep_the_strongest() {
+        // Bergen: the hub group outranks the street-stop group it shares two stops with.
+        let (hubs, sentrum) = (group("7", &["1", "2", "3"]), group("174", &["2", "3", "4"]));
+        assert_eq!(demoted(&[(&hubs, 0.92), (&sentrum, 0.61)]),
+            vec![("NSR:GroupOfStopPlaces:174".into(), "NSR:GroupOfStopPlaces:7".into())]);
+    }
 
-        let line_for = |id: &str| content.lines()
-            .find(|l| l.contains(id) && l.contains("\"place_id\""))
-            .unwrap_or_else(|| panic!("{id} not in output")).to_string();
-        let importance_of = |line: &str| -> f64 {
-            let key = "\"importance\":";
-            let i = line.find(key).expect("importance field") + key.len();
-            let rest = &line[i..];
-            let end = rest.find(|c: char| c != '.' && c != '-' && !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest[..end].parse().unwrap()
-        };
+    #[test]
+    fn overlapping_groups_tie_on_members_then_lower_id() {
+        // Tønsberg: two groups with identical members and importance.
+        let (a, b) = (group("186", &["1", "2"]), group("23", &["1", "2"]));
+        assert_eq!(demoted(&[(&a, 0.92), (&b, 0.92)]),
+            vec![("NSR:GroupOfStopPlaces:186".into(), "NSR:GroupOfStopPlaces:23".into())]);
+        let (small, big) = (group("1", &["1"]), group("2", &["1", "2"]));
+        assert_eq!(demoted(&[(&small, 0.5), (&big, 0.5)]),
+            vec![("NSR:GroupOfStopPlaces:1".into(), "NSR:GroupOfStopPlaces:2".into())]);
+    }
 
-        let demoted = line_for("NSR:GroupOfStopPlaces:1");
-        let kept = line_for("NSR:GroupOfStopPlaces:72");
-        let expected_demoted = SECONDARY_GOSP_IMPORTANCE.max(IMPORTANCE_FLOOR);
-        assert_eq!(importance_of(&demoted), expected_demoted,
-            "demoted GoSP must be pinned at max(SECONDARY_GOSP_IMPORTANCE, floor)");
-        assert!(importance_of(&kept) >= expected_demoted,
-            "non-demoted GoSP importance must be at or above the secondary-GoSP floor");
-        assert!(demoted.contains("\"rank_address\":0"),
-            "demoted GoSP must have rank_address=0 (forfeits Photon's short-query +0.4 boost)");
-        assert!(!kept.contains("\"rank_address\":0"),
-            "non-demoted GoSP must keep its configured rank_address");
+    #[test]
+    fn overlap_is_transitive_and_disjoint_groups_stay() {
+        let (a, b, c, d) = (group("1", &["1", "2"]), group("2", &["2", "3"]), group("3", &["3", "4"]), group("4", &["9"]));
+        assert_eq!(demoted(&[(&a, 0.3), (&b, 0.9), (&c, 0.5), (&d, 0.1)]), vec![
+            ("NSR:GroupOfStopPlaces:1".into(), "NSR:GroupOfStopPlaces:2".into()),
+            ("NSR:GroupOfStopPlaces:3".into(), "NSR:GroupOfStopPlaces:2".into()),
+        ]);
+    }
+
+    #[test]
+    fn unconvertible_groups_do_not_join_overlap() {
+        let (kept, mut nameless, mut nowhere) = (group("1", &["1", "2"]), group("2", &["1", "2", "3"]), group("3", &["2"]));
+        nameless.name = None;
+        nowhere.centroid = None;
+        assert!(demoted(&[(&kept, 0.5), (&nameless, 0.9), (&nowhere, 0.9)]).is_empty());
+    }
+
+    #[test]
+    fn secondary_gosp_is_floored_and_loses_rank_address() {
+        let config = test_config();
+        let sp = config.stop_place.as_ref().unwrap();
+        let importance_calc = ImportanceCalculator::new(&EMPTY_USAGE);
+        let gosp = group("1", &["337"]);
+        let pops = HashMap::from([("NSR:StopPlace:337".to_string(), 250_000_i64)]);
+        let convert = |secondary| convert_gosp(sp, &importance_calc, &gosp, &HashMap::new(), &pops, &HashMap::new(), secondary)
+            .unwrap().content.remove(0);
+
+        let (demoted, kept) = (convert(true), convert(false));
+        assert_eq!(demoted.importance.0, RawNumber::from_f64_6dp(SECONDARY_GOSP_IMPORTANCE.max(IMPORTANCE_FLOOR)).0);
+        assert_eq!(demoted.rank_address, 0, "forfeits Photon's short-query +0.4 boost");
+        assert!(kept.importance.0 != demoted.importance.0);
+        assert_eq!(kept.rank_address, sp.group_of_stop_places.rank_address);
     }
 
     #[test]

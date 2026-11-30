@@ -210,17 +210,6 @@ pub struct DedupeConfig {
 pub struct GroupOfStopPlacesConfig {
     #[serde(default = "default_gosp_rank")]
     pub rank_address: i32,
-    /// Explicit list of GoSP IDs to demote in autocomplete. Each listed GoSP gets its
-    /// importance capped to `SECONDARY_GOSP_IMPORTANCE` and its `rank_address` set to 0,
-    /// which forfeits the +0.4 weight Photon's `setupShortQuery` gives non-"other" docs.
-    /// Use this to silence redundant aggregators like NSR:GroupOfStopPlaces:7 "Bergen", which
-    /// coexists with the more useful NSR:GroupOfStopPlaces:174 "Bergen sentrum". Add new IDs
-    /// here when they're identified in production - automatic detection was tried (member
-    /// count, then name=locality match) and rejected, because the only known false-positive
-    /// class (a canonical city GoSP that happens to have a sibling) is hard to distinguish
-    /// from a real redundant aggregator.
-    #[serde(default)]
-    pub secondary_gosps: Vec<String>,
 }
 
 fn default_gosp_rank() -> i32 { 30 }
@@ -229,7 +218,7 @@ fn default_gosp_rank() -> i32 { 30 }
 
 impl Default for GroupOfStopPlacesConfig {
     fn default() -> Self {
-        Self { rank_address: default_gosp_rank(), secondary_gosps: Vec::new() }
+        Self { rank_address: default_gosp_rank() }
     }
 }
 
