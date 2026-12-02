@@ -210,6 +210,9 @@ pub struct DedupeConfig {
 pub struct GroupOfStopPlacesConfig {
     #[serde(default = "default_gosp_rank")]
     pub rank_address: i32,
+    /// Lift hub members of each group; see `HUB_BOOST` in `source::stopplace::convert`.
+    #[serde(default)]
+    pub lift_hubs: bool,
 }
 
 fn default_gosp_rank() -> i32 { 30 }
@@ -218,7 +221,7 @@ fn default_gosp_rank() -> i32 { 30 }
 
 impl Default for GroupOfStopPlacesConfig {
     fn default() -> Self {
-        Self { rank_address: default_gosp_rank() }
+        Self { rank_address: default_gosp_rank(), lift_hubs: false }
     }
 }
 

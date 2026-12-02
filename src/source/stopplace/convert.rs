@@ -29,6 +29,11 @@ const SECONDARY_GOSP_IMPORTANCE: f64 = 0.001;
 /// the viable band is tight (~0.88-0.96), so re-check the `oslo`/`olso` acceptance tests if changed.
 const GOSP_IMPORTANCE_CAP: f64 = 0.92;
 
+/// With `liftHubs`, hub members of a group gain this, capped this far below the group. It equals
+/// Photon's exact-over-prefix name bonus, so "Bergen stasjon" (0.53) can beat exact "Berge" stops (0.08).
+const HUB_BOOST: f64 = 0.2;
+const HUB_STOP_TYPES: [&str; 2] = ["railStation", "busStation"];
+
 use super::popularity::{calculate_stop_popularity, popularity_with, stop_factors};
 use super::registers::{fold, SkipSet, StopPoint};
 use super::xml::*;
@@ -60,25 +65,7 @@ pub fn convert_all(
         (sp.id.clone(), popularity_with(stop_place, sp, children, factors))
     }).collect();
 
-    let mut entries = Vec::new();
-
-    // Convert stop places. Skipped stops still shape their parents and groups above.
-    for sp in result.stop_places.iter().filter(|sp| !skip.contains(&sp.id)) {
-        let pop = stop_popularities.get(&sp.id).copied().unwrap_or(0);
-        let children = child_stops.get(sp.id.as_str()).map(Vec::as_slice).unwrap_or_default();
-
-        if let Some(entry) = convert_stop_place(
-            stop_place, &importance_calc, sp, &result.topo_places,
-            &result.fare_zone_authorities, pop, children, skip,
-        ) {
-            entries.push(entry);
-        }
-    }
-
-    let stop_by_id: HashMap<&str, &StopPlaceXml> =
-        result.stop_places.iter().map(|sp| (sp.id.as_str(), sp)).collect();
-
-    // Convert groups of stop places, except those whose members are all skipped, none for a stop
+    // Groups of stop places, except those whose members are all skipped, none for a stop
     // in another register
     let groups: Vec<(&GroupOfStopPlacesXml, f64)> = result.groups.iter()
         .filter(|gosp| {
@@ -89,6 +76,36 @@ pub fn convert_all(
         .collect();
     let secondaries = overlapping_secondaries(&groups);
     log_secondaries(&secondaries);
+    let hub_caps = if stop_place.group_of_stop_places.lift_hubs {
+        hub_caps(&importance_calc, &groups, &secondaries, &stop_popularities)
+    } else {
+        HashMap::new()
+    };
+    let mut lifted = 0;
+
+    let mut entries = Vec::new();
+
+    // Convert stop places. Skipped stops still shape their parents and groups above.
+    for sp in result.stop_places.iter().filter(|sp| !skip.contains(&sp.id)) {
+        let pop = stop_popularities.get(&sp.id).copied().unwrap_or(0);
+        let children = child_stops.get(sp.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+
+        let hub_cap = hub_caps.get(sp.id.as_str()).copied().filter(|_| is_hub(sp, children));
+        lifted += usize::from(hub_cap.is_some());
+
+        if let Some(entry) = convert_stop_place(
+            stop_place, &importance_calc, sp, &result.topo_places,
+            &result.fare_zone_authorities, pop, children, skip, hub_cap,
+        ) {
+            entries.push(entry);
+        }
+    }
+    if stop_place.group_of_stop_places.lift_hubs {
+        eprintln!("Lifted {lifted} hub stops of stop place groups");
+    }
+
+    let stop_by_id: HashMap<&str, &StopPlaceXml> =
+        result.stop_places.iter().map(|sp| (sp.id.as_str(), sp)).collect();
 
     for &(gosp, _) in &groups {
         let is_secondary = secondaries.contains_key(gosp.id.as_str());
@@ -150,7 +167,7 @@ fn overlapping_secondaries<'a>(
     let mut parent: Vec<usize> = (0..groups.len()).collect();
     let mut first_group_of: HashMap<&str, usize> = HashMap::new();
     for (i, (gosp, _)) in groups.iter().enumerate() {
-        if gosp.name.is_none() || gosp.centroid.is_none() {
+        if !is_convertible(gosp) {
             continue;
         }
         for m in gosp_members(gosp) {
@@ -277,6 +294,7 @@ pub(crate) fn convert_stop_place(
     popularity: i64,
     child_stops: &[&StopPlaceXml],
     skip: &SkipSet,
+    hub_cap: Option<f64>,
 ) -> Option<NominatimPlace> {
     let centroid_xml = sp.centroid.as_ref()?;
     let coord = Coordinate::new(centroid_xml.location.latitude, centroid_xml.location.longitude);
@@ -286,9 +304,9 @@ pub(crate) fn convert_stop_place(
     let country = determine_country(topo_places, sp, &coord);
     let child_types: Vec<&str> =
         child_stops.iter().filter_map(|c| c.stop_place_type.as_deref()).collect();
-    let importance = RawNumber::from_f64_6dp(
-        importance_calc.apply_country_factor(importance_calc.calculate_importance(popularity as f64), Some(&country)),
-    );
+    let own = importance_calc.calculate_importance(popularity as f64);
+    let lifted = hub_cap.map_or(own, |cap| own.max((own + HUB_BOOST).min(cap)));
+    let importance = RawNumber::from_f64_6dp(importance_calc.apply_country_factor(lifted, Some(&country)));
     // A child whose parent is skipped stands alone; as a child it would be hidden by default.
     let has_parent = sp.parent_site_ref.as_ref().is_some_and(|p| !skip.contains(&p.ref_));
     let role = classify_role(&child_types, has_parent);
@@ -583,12 +601,48 @@ fn gosp_importance(
     gosp: &GroupOfStopPlacesXml,
     stop_popularities: &HashMap<String, i64>,
 ) -> f64 {
-    let pop = calculate_gosp_popularity(gosp, stop_popularities);
-    let capped = importance_calc.calculate_importance_for(&gosp.id, pop).min(GOSP_IMPORTANCE_CAP);
+    let capped = capped_gosp_importance(importance_calc, gosp, stop_popularities);
     let country = gosp.centroid.as_ref()
         .and_then(|c| geo::get_country(&Coordinate::new(c.location.latitude, c.location.longitude)))
         .unwrap_or_else(Country::no);
     importance_calc.apply_country_factor(capped, Some(&country))
+}
+
+fn capped_gosp_importance(
+    importance_calc: &ImportanceCalculator,
+    gosp: &GroupOfStopPlacesXml,
+    stop_popularities: &HashMap<String, i64>,
+) -> f64 {
+    let pop = calculate_gosp_popularity(gosp, stop_popularities);
+    importance_calc.calculate_importance_for(&gosp.id, pop).min(GOSP_IMPORTANCE_CAP)
+}
+
+/// Member stop id -> the most its hub importance may be lifted to, before the country factor so a
+/// foreign group's lower importance doesn't squash its hubs together.
+fn hub_caps<'a>(
+    importance_calc: &ImportanceCalculator,
+    groups: &[(&'a GroupOfStopPlacesXml, f64)],
+    secondaries: &HashMap<&str, &GroupOfStopPlacesXml>,
+    stop_popularities: &HashMap<String, i64>,
+) -> HashMap<&'a str, f64> {
+    groups.iter()
+        .filter(|(gosp, _)| is_convertible(gosp) && !secondaries.contains_key(gosp.id.as_str()))
+        .flat_map(|(gosp, _)| {
+            let cap = capped_gosp_importance(importance_calc, gosp, stop_popularities) - HUB_BOOST;
+            gosp_members(gosp).iter().map(move |m| (m.ref_.as_str(), cap))
+        })
+        .collect()
+}
+
+fn is_hub(sp: &StopPlaceXml, children: &[&StopPlaceXml]) -> bool {
+    std::iter::once(sp).chain(children.iter().copied())
+        .filter_map(|s| s.stop_place_type.as_deref())
+        .any(|t| HUB_STOP_TYPES.contains(&t))
+}
+
+/// `convert_gosp` drops groups without a name or centroid.
+fn is_convertible(gosp: &GroupOfStopPlacesXml) -> bool {
+    gosp.name.is_some() && gosp.centroid.is_some()
 }
 
 pub(crate) fn convert_gosp(
@@ -948,7 +1002,7 @@ mod tests {
         ]);
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &parent, &HashMap::new(),
-            no_zones(), 50, &[&child_rail, &child_tram], &SkipSet::default(),
+            no_zones(), 50, &[&child_rail, &child_tram], &SkipSet::default(), None,
         ).unwrap();
         // Trailing "Nationaltheatret" is the tram child's name: child names are only deduped,
         // not filtered against the parent's name.
@@ -975,7 +1029,7 @@ mod tests {
         let alt_name = |sp: &StopPlaceXml, children: &[&StopPlaceXml]| {
             let place = convert_stop_place(
                 config.stop_place.as_ref().unwrap(), &importance_calc, sp, &HashMap::new(),
-                no_zones(), 50, children, &skip,
+                no_zones(), 50, children, &skip, None,
             ).unwrap();
             place.content[0].name.as_ref().unwrap().alt_name.clone()
         };
@@ -992,7 +1046,7 @@ mod tests {
         let sp = make_stop_place("SSR:StopPlace:1", "Test", Some("rail"), Some("railStation"));
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &sp, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         let content = &result.content[0];
         assert_eq!(content.extra.source.as_deref(), Some("ssr"));
@@ -1007,7 +1061,7 @@ mod tests {
         let sp = make_stop_place("NSR:StopPlace:1", "Test", Some("funicular"), Some("other"));
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &sp, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         let cats = &result.content[0].categories;
         assert!(cats.iter().any(|c| c == "legacy.category.funicular"));
@@ -1021,7 +1075,7 @@ mod tests {
         let sp = make_stop_place("NSR:StopPlace:1", "Test", Some("bus"), Some("onstreetBus"));
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &sp, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         let cats = &result.content[0].categories;
         assert!(!cats.iter().any(|c| c == "legacy.category.bus"));
@@ -1035,7 +1089,7 @@ mod tests {
         let sp = make_stop_place("NSR:StopPlace:1", "Test", Some("rail"), Some("railStation"));
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &sp, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         let cats = &result.content[0].categories;
         assert!(cats.iter().any(|c| c == "stop_place_type.railStation"), "{cats:?}");
@@ -1051,7 +1105,7 @@ mod tests {
         let metro = make_stop_place("NSR:StopPlace:C3", "Metro", None, Some("metroStation"));
         let result = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &sp, &HashMap::new(),
-            no_zones(), 50, &[&bus, &rail, &metro], &SkipSet::default(),
+            no_zones(), 50, &[&bus, &rail, &metro], &SkipSet::default(), None,
         ).unwrap();
         let cats = &result.content[0].categories;
         assert!(cats.iter().any(|c| c == "legacy.category.funicular"));
@@ -1076,7 +1130,7 @@ mod tests {
         let standalone = make_stop_place("NSR:StopPlace:Solo", "Solo", Some("bus"), Some("onstreetBus"));
         let res = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &standalone, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         assert_eq!(res.content[0].extra.stop_place_role.as_deref(), Some("standalone"));
 
@@ -1085,7 +1139,7 @@ mod tests {
         child.parent_site_ref = Some(RefAttr { ref_: "NSR:StopPlace:Parent".to_string() });
         let res = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &child, &HashMap::new(),
-            no_zones(), 50, &[], &SkipSet::default(),
+            no_zones(), 50, &[], &SkipSet::default(), None,
         ).unwrap();
         assert_eq!(res.content[0].extra.stop_place_role.as_deref(), Some("child"));
 
@@ -1095,7 +1149,7 @@ mod tests {
         let bus_child = make_stop_place("NSR:StopPlace:C1", "Bus", None, Some("onstreetBus"));
         let res = convert_stop_place(
             config.stop_place.as_ref().unwrap(), &importance_calc, &both, &HashMap::new(),
-            no_zones(), 50, &[&bus_child], &SkipSet::default(),
+            no_zones(), 50, &[&bus_child], &SkipSet::default(), None,
         ).unwrap();
         assert_eq!(res.content[0].extra.stop_place_role.as_deref(), Some("parent"));
     }
@@ -1442,7 +1496,7 @@ mod tests {
             let mut sp = make_stop_place("SSR:StopPlace:1", "Stop", Some("bus"), None);
             sp.centroid = Some(CentroidXml { location: LocationXml { longitude: lon, latitude: lat } });
             let place = convert_stop_place(stop_place, calc, &sp, &HashMap::new(), &zones,
-                1_000, &[], &SkipSet::default()).unwrap();
+                1_000, &[], &SkipSet::default(), None).unwrap();
             place.content[0].importance.0.parse::<f64>().unwrap()
         };
         let (gothenburg, oslo) = ((57.709, 11.973), (59.911, 10.753));
@@ -1566,6 +1620,94 @@ mod tests {
         assert_eq!(demoted.rank_address, 0, "forfeits Photon's short-query +0.4 boost");
         assert!(kept.importance.0 != demoted.importance.0);
         assert_eq!(kept.rank_address, sp.group_of_stop_places.rank_address);
+    }
+
+    fn stop_importance(hub_cap: Option<f64>) -> f64 {
+        let config = test_config();
+        let sp = make_stop_place("NSR:StopPlace:1", "S", Some("rail"), Some("railStation"));
+        let calc = ImportanceCalculator::new(&EMPTY_USAGE);
+        convert_stop_place(config.stop_place.as_ref().unwrap(), &calc, &sp, &HashMap::new(), &HashMap::new(),
+            50_000, &[], &SkipSet::default(), hub_cap)
+            .unwrap().content[0].importance.0.parse().unwrap()
+    }
+
+    #[test]
+    fn hub_gains_boost() {
+        let own = stop_importance(None);
+        assert!((stop_importance(Some(1.0)) - (own + HUB_BOOST)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hub_lift_stops_at_cap() {
+        let cap = stop_importance(None) + 0.05;
+        assert!((stop_importance(Some(cap)) - cap).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hub_lift_never_lowers() {
+        assert_eq!(stop_importance(Some(0.01)), stop_importance(None));
+    }
+
+    #[test]
+    fn hub_caps_skip_secondaries_and_ignore_country_factor() {
+        let (kept, secondary) = (group("1", &["1"]), group("2", &["2"]));
+        let pops = HashMap::from([
+            ("NSR:StopPlace:1".to_string(), 1_000_000_000_i64),
+            ("NSR:StopPlace:2".to_string(), 1_000_000_000_i64),
+        ]);
+        let factors: CountryFactors = serde_json::from_str(r#"{"no": 0.5}"#).unwrap();
+        let calc = ImportanceCalculator::new(&EMPTY_USAGE).with_country_factors(&factors);
+        let secondaries = HashMap::from([(secondary.id.as_str(), &kept)]);
+
+        let caps = hub_caps(&calc, &[(&kept, 0.46), (&secondary, 0.46)], &secondaries, &pops);
+        assert_eq!(caps.len(), 1);
+        assert!((caps["NSR:StopPlace:1"] - (GOSP_IMPORTANCE_CAP - HUB_BOOST)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hub_types_include_children() {
+        let rail = make_stop_place("NSR:StopPlace:1", "Bergen stasjon", Some("rail"), Some("railStation"));
+        let street = make_stop_place("NSR:StopPlace:2", "Torget", Some("bus"), Some("onstreetBus"));
+        let parent = make_stop_place("NSR:StopPlace:3", "Hub", None, None);
+        assert!(is_hub(&rail, &[]));
+        assert!(!is_hub(&street, &[]));
+        assert!(is_hub(&parent, &[&rail]));
+    }
+
+    #[test]
+    fn lift_hubs_lifts_hub_members_only() {
+        let stop = |id: &str, kind: &str, parent: &str| format!(
+            r#"<StopPlace id="{id}"><Name>{id}</Name><Centroid><Location><Longitude>10.7</Longitude>
+            <Latitude>59.9</Latitude></Location></Centroid><StopPlaceType>{kind}</StopPlaceType>{parent}</StopPlace>"#);
+        let xml = [
+            stop("NSR:StopPlace:1", "", ""),
+            stop("NSR:StopPlace:2", "railStation", r#"<ParentSiteRef ref="NSR:StopPlace:1"/>"#),
+            stop("NSR:StopPlace:3", "onstreetBus", ""),
+            stop("NSR:StopPlace:4", "railStation", ""),
+            r#"<GroupOfStopPlaces id="NSR:GroupOfStopPlaces:1"><Name>G</Name><Centroid><Location>
+            <Longitude>10.7</Longitude><Latitude>59.9</Latitude></Location></Centroid><members>
+            <StopPlaceRef ref="NSR:StopPlace:1"/><StopPlaceRef ref="NSR:StopPlace:3"/>
+            <StopPlaceRef ref="NSR:StopPlace:4"/></members></GroupOfStopPlaces>"#.into(),
+        ].concat();
+        let input = std::env::temp_dir().join("test_lift_hubs.xml");
+        std::fs::write(&input, format!("<root>{xml}</root>")).unwrap();
+        let importances = |lift: bool| {
+            let mut config = test_config();
+            config.stop_place.as_mut().unwrap().group_of_stop_places.lift_hubs = lift;
+            let output = std::env::temp_dir().join(format!("test_lift_hubs_{lift}.ndjson"));
+            convert_all(&config, &input, &output, false, &UsageBoost::empty(), &SkipSet::default()).unwrap();
+            let content = std::fs::read_to_string(&output).unwrap();
+            let _ = std::fs::remove_file(&output);
+            ["NSR:StopPlace:1", "NSR:StopPlace:3", "NSR:GroupOfStopPlaces:1"].map(|id| {
+                let line: serde_json::Value = serde_json::from_str(stop_line(&content, id)).unwrap();
+                line["content"][0]["importance"].as_f64().unwrap()
+            })
+        };
+        let ([hub, street, group], [hub_lifted, street_lifted, group_lifted]) = (importances(false), importances(true));
+        assert!(hub_lifted > hub, "parent is a hub through its rail child");
+        assert_eq!(street_lifted, street);
+        assert_eq!(group_lifted, group);
+        let _ = std::fs::remove_file(&input);
     }
 
     #[test]

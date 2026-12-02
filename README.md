@@ -167,6 +167,17 @@ Swedish hits below Norwegian ones:
 Importance is one additive term in Photon's rank, so a factor settles near-ties but does not
 override a large importance gap.
 
+### Hub lift
+
+`stopPlace.groupOfStopPlaces.liftHubs: true` lifts the rail and bus stations that are members of a
+stop place group (GoSP): each gains 0.2 importance, capped 0.2 below its group. Photon ranks an exact
+name match 0.2 above a prefix match, so without it "Bergen stasjon" (0.53) sinks below dozens of
+small "Berge" stops (0.08) for `berge`. The lift is applied before the country factor.
+
+```json
+"groupOfStopPlaces": { "rankAddress": 30, "liftHubs": true }
+```
+
 ### Usage boost
 
 A semicolon-separated `id;name;usage` CSV nudges popular entities up the importance ranking.
