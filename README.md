@@ -257,4 +257,4 @@ via the [countryboundaries](https://github.com/westnordost/countryboundaries) ge
 
 ## License
 
-[EUPL-1.2](LICENSE.md)
+[EUPL-1.2](LICENSE.txt)
