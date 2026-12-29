@@ -539,6 +539,7 @@ fn build_stop_alt_names(
         alt_names.extend(alt_stop_names(cs, sp_name, None));
         alt_names.extend(carried_for(&cs.id));
     }
+    alt_names.retain(|n| n != sp_name);
     dedup_preserve_order(&mut alt_names);
     alt_names
 }
@@ -1004,11 +1005,10 @@ mod tests {
             config.stop_place.as_ref().unwrap(), &importance_calc, &parent, &HashMap::new(),
             no_zones(), 50, &[&child_rail, &child_tram], &SkipSet::default(), None,
         ).unwrap();
-        // Trailing "Nationaltheatret" is the tram child's name: child names are only deduped,
-        // not filtered against the parent's name.
+        // The tram child's name equals the parent's name, so it is dropped.
         assert_eq!(
             result.content[0].name.as_ref().unwrap().alt_name.as_deref(),
-            Some("Nationaltheatret stasjon;Nasjonalteatret;National Theatre;Nationaltheatret"),
+            Some("Nationaltheatret stasjon;Nasjonalteatret;National Theatre"),
         );
     }
 
