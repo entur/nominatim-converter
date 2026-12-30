@@ -198,6 +198,7 @@ fn convert_street(
         sw.lon.max(ne.lon), sw.lat.max(ne.lat),
     ];
     let street_name = addr.adressenavn.as_deref().unwrap_or("");
+    let alt_name = addr.adressetilleggsnavn.clone().filter(|n| n != street_name);
     let id = format!("KVE:TopographicPlace:{}-{street_name}", addr.kommunenummer.as_deref().unwrap_or(""));
 
     let KommuneFields { county_gid, locality_gid, fylkesnavn } =
@@ -233,7 +234,7 @@ fn convert_street(
             name: Some(Name {
                 name: Some(street_name.to_string()),
                 name_en: None,
-                alt_name: addr.adressetilleggsnavn.clone(),
+                alt_name: alt_name.clone(),
             }),
             housenumber: None,
             address: Address {
@@ -257,7 +258,7 @@ fn convert_street(
                 borough: addr.grunnkretsnavn.as_ref().map(|n| titleize(n)),
                 borough_gid: addr.grunnkretsnummer.as_ref().map(|n| format!("KVE:Borough:{n}")),
                 tags: join_osm_values(&visible_cats),
-                alt_name: addr.adressetilleggsnavn.clone(),
+                alt_name,
                 ..Default::default()
             },
         }],
@@ -358,6 +359,41 @@ mod tests {
         assert!(bbox[1] < bbox[3], "minLat < maxLat: {bbox:?}");
         assert!(bbox[0] <= centroid[0] && centroid[0] <= bbox[2], "centroid lon inside bbox");
         assert!(bbox[1] <= centroid[1] && centroid[1] <= bbox[3], "centroid lat inside bbox");
+    }
+
+    #[test]
+    fn street_alt_name_skips_own_name() {
+        let config = test_config();
+        let usage = UsageBoost::empty();
+        let importance_calc = ImportanceCalculator::new(&usage);
+        let street = |tilleggsnavn: &str| {
+            let addr = MatrikkelAdresse {
+                lokalid: "1".to_string(),
+                kommunenummer: Some("3420".to_string()),
+                kommunenavn: Some("Elverum".to_string()),
+                adressetilleggsnavn: Some(tilleggsnavn.to_string()),
+                adressenavn: Some("Teigane".to_string()),
+                nummer: Some("1".to_string()),
+                bokstav: None,
+                nord: 6755767.45,
+                ost: 311612.78,
+                postnummer: Some("2406".to_string()),
+                poststed: "ELVERUM".to_string(),
+                grunnkretsnummer: None,
+                grunnkretsnavn: None,
+            };
+            let agg = StreetAgg {
+                sum_ost: addr.ost, sum_nord: addr.nord,
+                min_ost: addr.ost, max_ost: addr.ost, min_nord: addr.nord, max_nord: addr.nord,
+                count: 1, representative: addr,
+            };
+            let place = convert_street(&agg, config.matrikkel.as_ref().unwrap(), &importance_calc, &HashMap::new());
+            let content = &place.content[0];
+            (content.name.as_ref().unwrap().alt_name.clone(), content.extra.alt_name.clone())
+        };
+        assert_eq!(street("Teigane"), (None, None));
+        let other = Some("Teigen gard".to_string());
+        assert_eq!(street("Teigen gard"), (other.clone(), other));
     }
 
     #[test]
